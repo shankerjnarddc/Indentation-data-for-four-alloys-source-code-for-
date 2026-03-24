@@ -1,0 +1,269 @@
+import os
+import numpy as np
+import pandas as pd
+from glob import glob
+from scipy.optimize import curve_fit
+
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.metrics import r2_score, mean_squared_error
+from sklearn.preprocessing import StandardScaler
+from joblib import dump
+
+
+# ============================================================
+# NIX–GAO MODEL
+# ============================================================
+def nix_gao(h, H0, h_star):
+    term = 1.0 + h_star / (h + 1e-12)
+    term = np.maximum(term, 0)
+    return np.sqrt(H0**2 * term)
+
+
+def compute_rmse(y_true, y_pred):
+    return np.sqrt(mean_squared_error(y_true, y_pred))
+
+
+# ============================================================
+# DATA LOADING
+# ============================================================
+def load_data_from_file(path_or_folder):
+    if os.path.isdir(path_or_folder):
+        files = glob(os.path.join(path_or_folder, "*.csv"))
+        data = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+        base_path = path_or_folder
+    else:
+        data = pd.read_csv(path_or_folder) if path_or_folder.endswith(".csv") else pd.read_excel(path_or_folder)
+        base_path = os.path.dirname(path_or_folder)
+
+    data.columns = [c.strip().lower() for c in data.columns]
+
+    if "h" not in data.columns:
+        raise ValueError("Column 'h' required.")
+
+    possible_H = ["hardness", "h_exp", "h_gpa", "hardness_gpa"]
+    Hcol = next((c for c in possible_H if c in data.columns), None)
+
+    if not Hcol:
+        nums = [c for c in data.select_dtypes(include=[np.number]).columns if c != "h"]
+        Hcol = nums[0]
+
+    data.rename(columns={Hcol: "H"}, inplace=True)
+    data.dropna(subset=["h", "H"], inplace=True)
+
+    return data, base_path
+
+
+# ============================================================
+# FEATURE ENGINEERING
+# ============================================================
+def compute_features(df):
+    df = df.copy()
+    df["area_proxy"] = df["h"]**2
+    df["reduced_strain"] = 1 / (df["h"] + 1e-12)
+    df["H_over_E"] = df["H"] / (df["H"].mean() + 1e-6)
+    df["pileup_proxy"] = df["H"] / (df["h"] + 1e-12)
+
+    if "grain_size" not in df.columns:
+        df["grain_size"] = 1.0
+
+    return df
+
+
+# ============================================================
+# NIX–GAO FIT + BOOTSTRAP
+# ============================================================
+def fit_nix_gao_with_ci(h, H, n_boot=200):
+    popt, _ = curve_fit(
+        nix_gao, h, H,
+        p0=[np.mean(H), 1],
+        bounds=([0, 0], [np.inf, np.inf]),
+        maxfev=20000
+    )
+
+    params_boot = []
+    for _ in range(n_boot):
+        idx = np.random.choice(len(h), len(h), replace=True)
+        try:
+            pb, _ = curve_fit(
+                nix_gao, h[idx], H[idx],
+                p0=popt,
+                bounds=([0, 0], [np.inf, np.inf]),
+                maxfev=20000
+            )
+            params_boot.append(pb)
+        except:
+            continue
+
+    return popt, np.array(params_boot)
+
+
+# ============================================================
+# ML MODEL
+# ============================================================
+def train_ml(X, y):
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X)
+
+    model = RandomForestRegressor(n_estimators=300, random_state=42)
+    model.fit(Xs, y)
+
+    cv = np.mean(cross_val_score(model, Xs, y, cv=5))
+    return model, scaler, cv
+
+
+# ============================================================
+# ML UNCERTAINTY (BOOTSTRAP)
+# ============================================================
+def ml_bootstrap_uncertainty(X_train, y_train, X_test, scaler, n_boot=100):
+
+    preds_boot = []
+
+    for _ in range(n_boot):
+        idx = np.random.choice(len(X_train), len(X_train), replace=True)
+
+        Xb = X_train.iloc[idx]
+        yb = y_train.iloc[idx]
+
+        model_b = RandomForestRegressor(n_estimators=300, random_state=42)
+        model_b.fit(scaler.fit_transform(Xb), yb)
+
+        preds = model_b.predict(scaler.transform(X_test))
+        preds_boot.append(preds)
+
+    preds_boot = np.array(preds_boot)
+
+    mean_pred = preds_boot.mean(axis=0)
+    low = np.percentile(preds_boot, 2.5, axis=0)
+    high = np.percentile(preds_boot, 97.5, axis=0)
+
+    return mean_pred, low, high
+
+
+# ============================================================
+# MAIN PIPELINE
+# ============================================================
+def run_ise_analysis(df, output_dir):
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    df = compute_features(df)
+
+    train_df, test_df = train_test_split(df, test_size=0.2, random_state=42)
+
+    # -------------------------------
+    # NIX–GAO FIT
+    # -------------------------------
+    popt, params_boot = fit_nix_gao_with_ci(
+        train_df["h"].values,
+        train_df["H"].values
+    )
+
+    H0_fit, hstar_fit = popt
+
+    train_df["H_NG"] = nix_gao(train_df["h"], H0_fit, hstar_fit)
+    test_df["H_NG"] = nix_gao(test_df["h"], H0_fit, hstar_fit)
+
+    train_df["delta_H"] = train_df["H"] - train_df["H_NG"]
+    test_df["delta_H"] = test_df["H"] - test_df["H_NG"]
+
+    # -------------------------------
+    # SAVE NG BOOTSTRAP PARAMS
+    # -------------------------------
+    pd.DataFrame(params_boot, columns=["H0", "h_star"]).to_csv(
+        os.path.join(output_dir, "nix_gao_bootstrap_params.csv"), index=False
+    )
+
+    # -------------------------------
+    # CI BAND
+    # -------------------------------
+    h_vals = np.linspace(df["h"].min(), df["h"].max(), 200)
+    H_boot = np.array([nix_gao(h_vals, p[0], p[1]) for p in params_boot])
+
+    df_ci = pd.DataFrame({
+        "h": h_vals,
+        "H_CI_low": np.percentile(H_boot, 2.5, axis=0),
+        "H_CI_high": np.percentile(H_boot, 97.5, axis=0)
+    })
+
+    df_ci.to_csv(os.path.join(output_dir, "nix_gao_ci_band.csv"), index=False)
+
+    # -------------------------------
+    # ML TRAINING
+    # -------------------------------
+    features = ["h", "area_proxy", "reduced_strain", "H_over_E", "pileup_proxy", "grain_size"]
+
+    X_train = train_df[features]
+    y_train = train_df["delta_H"]
+    X_test = test_df[features]
+
+    model, scaler, cv_score = train_ml(X_train, y_train)
+
+    # -------------------------------
+    # ML UNCERTAINTY
+    # -------------------------------
+    delta_mean, delta_low, delta_high = ml_bootstrap_uncertainty(
+        X_train, y_train, X_test, scaler
+    )
+
+    test_df["H_corrected"] = test_df["H_NG"] + delta_mean
+    test_df["H_low"] = test_df["H_NG"] + delta_low
+    test_df["H_high"] = test_df["H_NG"] + delta_high
+
+    # -------------------------------
+    # TRUE HARDNESS
+    # -------------------------------
+    popt_after, _ = fit_nix_gao_with_ci(
+        test_df["h"].values,
+        test_df["H_corrected"].values,
+        n_boot=80
+    )
+
+    H0_after, hstar_after = popt_after
+
+    # -------------------------------
+    # METRICS
+    # -------------------------------
+    metrics = pd.DataFrame([{
+        "H0_true_before_ML": H0_fit,
+        "H0_true_after_ML": H0_after,
+        "hstar_before_ML": hstar_fit,
+        "hstar_after_ML": hstar_after,
+        "H0_CI_lower": np.percentile(params_boot[:,0], 2.5),
+        "H0_CI_upper": np.percentile(params_boot[:,0], 97.5),
+        "hstar_CI_lower": np.percentile(params_boot[:,1], 2.5),
+        "hstar_CI_upper": np.percentile(params_boot[:,1], 97.5),
+        "R2_NG": r2_score(test_df["H"], test_df["H_NG"]),
+        "RMSE_NG": compute_rmse(test_df["H"], test_df["H_NG"]),
+        "R2_ML_corrected": r2_score(test_df["H"], test_df["H_corrected"]),
+        "RMSE_ML_corrected": compute_rmse(test_df["H"], test_df["H_corrected"]),
+        "cv_score": cv_score
+    }])
+
+    metrics.to_csv(os.path.join(output_dir, "ise_metrics.csv"), index=False)
+
+    # -------------------------------
+    # SAVE FINAL RESULTS
+    # -------------------------------
+    df_final = pd.concat([train_df, test_df])
+    df_final.to_csv(os.path.join(output_dir, "ise_analysis_results.csv"), index=False)
+
+    test_df.to_csv(os.path.join(output_dir, "ml_uncertainty.csv"), index=False)
+
+    return df_final, model, scaler, metrics
+
+
+# ============================================================
+# EXECUTION
+# ============================================================
+input_path = r"C:\Users\Admin\Desktop\indentation\result21032026\equi\new result random"
+
+data, base_path = load_data_from_file(input_path)
+
+df_results, model, scaler, metrics = run_ise_analysis(data, base_path)
+
+dump(model, os.path.join(base_path, "ise_rf_model.joblib"))
+
+print("\n✅ ALL RESULTS SAVED IN:", base_path)
+print("\n===== METRICS =====")
+print(metrics)
